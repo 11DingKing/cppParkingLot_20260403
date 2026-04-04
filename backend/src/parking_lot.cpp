@@ -142,9 +142,10 @@ double ParkingLot::exitParking(const std::string& plate) {
     }
     
     // 计算费用
-    double hours = vehicle->getParkingDuration();
+    time_t entryTime = vehicle->getEntryTime();
+    time_t exitTime = time(nullptr);
     Member* member = getMember(plate);
-    double fee = feeRate_.calculate(hours, member);
+    double fee = feeRate_.calculateWithEntryTime(entryTime, exitTime, member);
     fee *= feeRate_.getTypeMultiplier(vehicle->getType());
     
     // 创建停车记录

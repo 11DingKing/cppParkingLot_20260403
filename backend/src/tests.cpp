@@ -233,45 +233,191 @@ TEST(Reservation_Serialization) {
 
 TEST(FeeRate_Default) {
     FeeRate rate;
-    ASSERT_EQ(rate.getHourlyRate(), 5.0);
+    ASSERT_EQ(rate.getRateTier1(), 5.0);
+    ASSERT_EQ(rate.getRateTier2(), 8.0);
     ASSERT_EQ(rate.getDailyMax(), 50.0);
-    ASSERT_EQ(rate.getFreeMinutes(), 15);
+    ASSERT_EQ(rate.getFreeMinutes(), 30);
     return true;
 }
 
 TEST(FeeRate_FreeParking) {
     FeeRate rate;
-    // 15分钟内免费
-    double fee = rate.calculate(0.2); // 12分钟
+    double fee = rate.calculate(0.4); // 24分钟 < 30分钟
     ASSERT_EQ(fee, 0.0);
     return true;
 }
 
-TEST(FeeRate_HourlyCalculation) {
+TEST(FeeRate_Exactly30Minutes) {
     FeeRate rate;
-    rate.setFreeMinutes(0); // 取消免费时段便于测试
-    
-    double fee = rate.calculate(2.0); // 2小时
-    ASSERT_EQ(fee, 10.0); // 5元/小时 * 2小时
+    double fee = rate.calculate(0.5); // 刚好30分钟
+    ASSERT_EQ(fee, 0.0);
     return true;
 }
 
-TEST(FeeRate_DailyMax) {
+TEST(FeeRate_JustOver30Minutes) {
     FeeRate rate;
-    rate.setFreeMinutes(0);
-    
-    double fee = rate.calculate(24.0); // 24小时
-    ASSERT_EQ(fee, 50.0); // 封顶50元
+    double fee = rate.calculate(0.51); // 30.6分钟，超过30分钟0.6分钟
+    ASSERT_EQ(fee, 0.05); // 0.6分钟 = 0.01小时 × 5元 = 0.05元
     return true;
 }
 
-TEST(FeeRate_MemberDiscount) {
+TEST(FeeRate_Tier1_1Hour) {
     FeeRate rate;
-    rate.setFreeMinutes(0);
+    double fee = rate.calculate(1.5); // 1.5小时 = 90分钟
+    ASSERT_EQ(fee, 5.0); // (90-30)=60分钟=1小时 × 5元 = 5元
+    return true;
+}
+
+TEST(FeeRate_Tier1_Exactly2Hours) {
+    FeeRate rate;
+    double fee = rate.calculate(2.5); // 2.5小时 = 150分钟
+    ASSERT_EQ(fee, 10.0); // (150-30)=120分钟=2小时 × 5元 = 10元
+    return true;
+}
+
+TEST(FeeRate_Tier2_3Hours) {
+    FeeRate rate;
+    double fee = rate.calculate(3.5); // 3.5小时 = 210分钟
+    // 免费30分钟，剩余180分钟=3小时
+    // 前2小时: 2×5=10元
+    // 后1小时: 1×8=8元
+    // 总计: 18元
+    ASSERT_EQ(fee, 18.0);
+    return true;
+}
+
+TEST(FeeRate_Tier2_4Hours) {
+    FeeRate rate;
+    double fee = rate.calculate(4.5); // 4.5小时 = 270分钟
+    // 免费30分钟，剩余240分钟=4小时
+    // 前2小时: 2×5=10元
+    // 后2小时: 2×8=16元
+    // 总计: 26元
+    ASSERT_EQ(fee, 26.0);
+    return true;
+}
+
+TEST(FeeRate_DailyMax_24Hours) {
+    FeeRate rate;
+    time_t now = time(nullptr);
+    tm entryTm = *localtime(&now);
+    entryTm.tm_hour = 8;
+    entryTm.tm_min = 0;
+    entryTm.tm_sec = 0;
+    time_t entryTime = mktime(&entryTm);
+    time_t exitTime = entryTime + 24 * 3600 + 30 * 60; // 24.5小时
     
-    Member vip("京A12345", MemberType::VIP, 12);
-    double fee = rate.calculate(2.0, &vip); // 2小时，VIP
-    ASSERT_EQ(fee, 5.0); // 10元 * 0.5
+    double fee = rate.calculateWithEntryTime(entryTime, exitTime);
+    // 24.5小时 = 1整天 + 0.5小时
+    // 整天: 50元
+    // 0.5小时: 0.5×8=4元
+    // 总计: 54元
+    ASSERT_EQ(fee, 54.0);
+    return true;
+}
+
+TEST(FeeRate_CrossDay_30Hours) {
+    FeeRate rate;
+    time_t now = time(nullptr);
+    tm entryTm = *localtime(&now);
+    entryTm.tm_hour = 10;
+    entryTm.tm_min = 0;
+    entryTm.tm_sec = 0;
+    time_t entryTime = mktime(&entryTm);
+    time_t exitTime = entryTime + 30 * 3600; // 30小时后
+    
+    double fee = rate.calculateWithEntryTime(entryTime, exitTime);
+    
+    // 第一天: 从10:00到次日10:00，共24小时
+    // 免费30分钟，剩余23.5小时
+    // 前2小时: 2×5=10元
+    // 后21.5小时: 21.5×8=172元
+    // 总计: 182元 > 50元封顶 → 50元
+    // 第二天: 从10:00到16:00，共6小时
+    // 6×8=48元
+    // 总计: 50 + 48 = 98元
+    ASSERT_EQ(fee, 98.0);
+    return true;
+}
+
+TEST(FeeRate_CrossDay_Midnight) {
+    FeeRate rate;
+    time_t now = time(nullptr);
+    tm entryTm = *localtime(&now);
+    entryTm.tm_hour = 23;
+    entryTm.tm_min = 0;
+    entryTm.tm_sec = 0;
+    time_t entryTime = mktime(&entryTm);
+    time_t exitTime = entryTime + 2 * 3600; // 2小时后，跨天
+    
+    double fee = rate.calculateWithEntryTime(entryTime, exitTime);
+    
+    // 总共2小时，不足24小时，按阶梯计费
+    // 免费30分钟，剩余1.5小时
+    // 1.5小时在第一阶梯内: 1.5×5=7.5元
+    ASSERT_EQ(fee, 7.5);
+    return true;
+}
+
+TEST(FeeRate_MemberDiscount_Monthly) {
+    FeeRate rate;
+    Member monthly("京A12345", MemberType::MONTHLY, 1);
+    
+    // 2.5小时 = 150分钟
+    // 免费30分钟，剩余120分钟=2小时
+    // 2×5=10元
+    // 月卡8折: 10×0.8=8元
+    double fee = rate.calculate(2.5, &monthly);
+    ASSERT_EQ(fee, 8.0);
+    return true;
+}
+
+TEST(FeeRate_MemberDiscount_Yearly) {
+    FeeRate rate;
+    Member yearly("京B67890", MemberType::YEARLY, 12);
+    
+    // 3.5小时 = 210分钟
+    // 免费30分钟，剩余180分钟=3小时
+    // 前2小时: 2×5=10元
+    // 后1小时: 1×8=8元
+    // 总计: 18元
+    // 年卡6折: 18×0.6=10.8元
+    double fee = rate.calculate(3.5, &yearly);
+    ASSERT_EQ(fee, 10.8);
+    return true;
+}
+
+TEST(FeeRate_MemberDiscount_VIP) {
+    FeeRate rate;
+    Member vip("京C11111", MemberType::VIP, 12);
+    
+    // 3.5小时 = 210分钟
+    // 免费30分钟，剩余180分钟=3小时
+    // 前2小时: 2×5=10元
+    // 后1小时: 1×8=8元
+    // 总计: 18元
+    // VIP 5折: 18×0.5=9元
+    double fee = rate.calculate(3.5, &vip);
+    ASSERT_EQ(fee, 9.0);
+    return true;
+}
+
+TEST(FeeRate_CrossDay_WithMemberDiscount) {
+    FeeRate rate;
+    Member monthly("京A12345", MemberType::MONTHLY, 1);
+    
+    time_t now = time(nullptr);
+    tm entryTm = *localtime(&now);
+    entryTm.tm_hour = 10;
+    entryTm.tm_min = 0;
+    entryTm.tm_sec = 0;
+    time_t entryTime = mktime(&entryTm);
+    time_t exitTime = entryTime + 30 * 3600; // 30小时后
+    
+    // 30小时原价: 98元
+    // 月卡8折: 98×0.8=78.4元
+    double fee = rate.calculateWithEntryTime(entryTime, exitTime, &monthly);
+    ASSERT_EQ(fee, 78.4);
     return true;
 }
 
@@ -280,6 +426,61 @@ TEST(FeeRate_VehicleTypeMultiplier) {
     ASSERT_EQ(rate.getTypeMultiplier(VehicleType::CAR), 1.0);
     ASSERT_EQ(rate.getTypeMultiplier(VehicleType::SUV), 1.2);
     ASSERT_EQ(rate.getTypeMultiplier(VehicleType::MOTORCYCLE), 0.5);
+    return true;
+}
+
+TEST(FeeRate_EdgeCase_Exactly24Hours) {
+    FeeRate rate;
+    time_t now = time(nullptr);
+    tm entryTm = *localtime(&now);
+    entryTm.tm_hour = 8;
+    entryTm.tm_min = 0;
+    entryTm.tm_sec = 0;
+    time_t entryTime = mktime(&entryTm);
+    time_t exitTime = entryTime + 24 * 3600; // 刚好24小时
+    
+    double fee = rate.calculateWithEntryTime(entryTime, exitTime);
+    // 刚好24小时 = 1整天
+    // 1整天: 50元
+    ASSERT_EQ(fee, 50.0);
+    return true;
+}
+
+TEST(FeeRate_EdgeCase_24Hours1Minute) {
+    FeeRate rate;
+    time_t now = time(nullptr);
+    tm entryTm = *localtime(&now);
+    entryTm.tm_hour = 8;
+    entryTm.tm_min = 0;
+    entryTm.tm_sec = 0;
+    time_t entryTime = mktime(&entryTm);
+    time_t exitTime = entryTime + 24 * 3600 + 60; // 24小时1分钟
+    
+    double fee = rate.calculateWithEntryTime(entryTime, exitTime);
+    // 24小时1分钟 = 1整天 + 1分钟
+    // 1整天: 50元
+    // 1分钟 = 1/60小时 × 8元 = 0.13元
+    // 总计: 50.13元
+    ASSERT_EQ(fee, 50.13);
+    return true;
+}
+
+TEST(FeeRate_Serialization) {
+    FeeRate rate;
+    rate.setFreeMinutes(30);
+    rate.setRateTier1(5.0);
+    rate.setRateTier2(8.0);
+    rate.setTier1ThresholdHours(2.0);
+    rate.setDailyMax(50.0);
+    
+    std::string data = rate.serialize();
+    FeeRate rate2 = FeeRate::deserialize(data);
+    
+    ASSERT_EQ(rate2.getFreeMinutes(), 30);
+    ASSERT_EQ(rate2.getRateTier1(), 5.0);
+    ASSERT_EQ(rate2.getRateTier2(), 8.0);
+    ASSERT_EQ(rate2.getTier1ThresholdHours(), 2.0);
+    ASSERT_EQ(rate2.getDailyMax(), 50.0);
     return true;
 }
 
